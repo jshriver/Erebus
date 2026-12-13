@@ -1,0 +1,120 @@
+# microarchitecture level:
+#   x86-64     any 64-bit x86 (NNUE still uses AVX2 via runtime detection)
+#   x86-64-v2  SSE4.2 + POPCNT          (Nehalem / 2009+)
+#   x86-64-v3  AVX2 + BMI2              (Haswell / Zen 1+) -- the usual pick
+#   x86-64-v4  AVX-512                  (Skylake-X / Zen 4+)
+name: Release binaries
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NAME: erebus
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.os }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux (22.04 runners: older glibc, so the binaries run on more distros)
+          - { os: linux,   arch: x86-64,    runner: ubuntu-22.04,     target: x86_64-unknown-linux-gnu,  cpu: x86-64,    bench: true }
+          - { os: linux,   arch: x86-64-v2, runner: ubuntu-22.04,     target: x86_64-unknown-linux-gnu,  cpu: x86-64-v2, bench: true }
+          - { os: linux,   arch: x86-64-v3, runner: ubuntu-22.04,     target: x86_64-unknown-linux-gnu,  cpu: x86-64-v3, bench: true }
+          - { os: linux,   arch: x86-64-v4, runner: ubuntu-22.04,     target: x86_64-unknown-linux-gnu,  cpu: x86-64-v4, bench: false }
+          - { os: linux,   arch: aarch64,   runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, cpu: generic,   bench: true }
+          # Windows
+          - { os: windows, arch: x86-64,    runner: windows-latest,   target: x86_64-pc-windows-msvc,    cpu: x86-64,    bench: true }
+          - { os: windows, arch: x86-64-v2, runner: windows-latest,   target: x86_64-pc-windows-msvc,    cpu: x86-64-v2, bench: true }
+          - { os: windows, arch: x86-64-v3, runner: windows-latest,   target: x86_64-pc-windows-msvc,    cpu: x86-64-v3, bench: true }
+          - { os: windows, arch: x86-64-v4, runner: windows-latest,   target: x86_64-pc-windows-msvc,    cpu: x86-64-v4, bench: false }
+          - { os: windows, arch: aarch64,   runner: windows-11-arm,   target: aarch64-pc-windows-msvc,   cpu: generic,   bench: true }
+          # macOS (Apple Silicon native; Intel cross-compiled on the same runner)
+          - { os: macos,   arch: apple-silicon, runner: macos-latest, target: aarch64-apple-darwin,      cpu: apple-m1,  bench: true }
+          - { os: macos,   arch: x86-64,    runner: macos-latest,     target: x86_64-apple-darwin,       cpu: x86-64,    bench: false }
+          - { os: macos,   arch: x86-64-v3, runner: macos-latest,     target: x86_64-apple-darwin,       cpu: x86-64-v3, bench: false }
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # This repo uses SHA-256 object IDs, which actions/checkout can't handle
+      # (https://github.com/actions/checkout/issues/1843), so check out by hand.
+      - name: Checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git init -q --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
+            fetch -q --depth 1 --no-tags origin "+${{ github.ref }}:refs/remotes/origin/build"
+          git checkout -q --detach refs/remotes/origin/build
+          git log -1 --format='Checked out %H (%s)'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}-${{ matrix.cpu }}
+
+      - name: Build
+        env:
+          RUSTFLAGS: -C target-cpu=${{ matrix.cpu }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        id: pkg
+        run: |
+          if [ "${{ github.ref_type }}" = tag ]; then
+            version="${{ github.ref_name }}"
+          else
+            version="$(git rev-parse --short HEAD)"
+          fi
+          ext=""; [ "${{ matrix.os }}" = windows ] && ext=".exe"
+          asset="${NAME}-${version}-${{ matrix.os }}-${{ matrix.arch }}${ext}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${NAME}${ext}" "dist/${asset}"
+          echo "asset=${asset}" >> "$GITHUB_OUTPUT"
+
+      # Smoke test (skipped where the runner can't execute the binary).
+      - name: Bench
+        if: matrix.bench
+        run: ./dist/${{ steps.pkg.outputs.asset }} bench
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.asset }}
+          path: dist/${{ steps.pkg.outputs.asset }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create/update the release with all assets attached
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
