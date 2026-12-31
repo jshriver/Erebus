@@ -241,7 +241,16 @@ impl Board {
             board.castle_mask[king as usize] &= !(3 << (color as usize * 2));
         }
 
-        board.ep_sq = str_to_sq(parts[3]);
+        board.ep_sq = str_to_sq(parts[3]).filter(|&ep| {
+            let (rank, pushed) = match board.side {
+                Color::White => (5, ep.wrapping_sub(8)),
+                Color::Black => (2, ep + 8),
+            };
+            ep >> 3 == rank
+                && board.sq_piece[ep as usize].is_none()
+                && board.sq_piece[pushed as usize] == Some((Piece::Pawn, board.side.flip()))
+                && board.ep_capturable(pushed, board.side)
+        });
 
         board.halfmove = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
         board.fullmove = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(1);
@@ -301,6 +310,13 @@ impl Board {
         }
         fen.push_str(&format!(" {} {}", self.halfmove, self.fullmove));
         fen
+    }
+
+    #[inline]
+    fn ep_capturable(&self, sq: u8, color: Color) -> bool {
+        let b = bit(sq);
+        let beside = ((b << 1) & NOT_FILE_A) | ((b >> 1) & NOT_FILE_H);
+        beside & self.pieces[color as usize][Piece::Pawn as usize] != 0
     }
 
     pub fn make_move(&mut self, mv: Move) {
@@ -363,9 +379,11 @@ impl Board {
                 self.set_piece(to, moving_piece, us);
                 feat[nfeat] = (moving_piece, us, to, true); nfeat += 1;
 
-                let ep = if us == Color::White { to - 8 } else { to + 8 };
-                self.ep_sq = Some(ep);
-                self.hash ^= ZOBRIST.ep_file[(ep & 7) as usize];
+                if self.ep_capturable(to, them) {
+                    let ep = if us == Color::White { to - 8 } else { to + 8 };
+                    self.ep_sq = Some(ep);
+                    self.hash ^= ZOBRIST.ep_file[(ep & 7) as usize];
+                }
             }
             MoveFlag::CastleKing | MoveFlag::CastleQueen => {
 
@@ -735,6 +753,40 @@ mod tests {
 #[cfg(test)]
 mod hash_tests {
     use super::*;
+
+    #[test]
+    fn ep_square_is_set_only_when_a_pawn_can_capture() {
+        crate::nnue::load_embedded();
+        let after = |fen: &str, moves: &[&str]| {
+            let mut b = Board::from_fen(fen).unwrap();
+            b.apply_moves(moves);
+            assert_eq!(b.history.len(), moves.len());
+            b
+        };
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+        let b = after(start, &["e2e4"]);
+        assert_eq!(b.ep_sq, None);
+        let c = after(start, &["e2e4", "g8f6", "g1f3", "f6g8", "f3g1"]);
+        assert_eq!(b.hash, c.hash);
+
+        for (reply, ep) in [("e7e5", "e6"), ("c7c5", "c6")] {
+            let b = after("rnbqkbnr/pppppppp/8/3P4/8/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1", &[reply]);
+            assert_eq!(b.ep_sq, str_to_sq(ep));
+        }
+
+        let b = after("4k3/8/8/8/7p/8/P7/4K3 w - - 0 1", &["a2a4"]);
+        assert_eq!(b.ep_sq, None);
+
+        for (fen, ep) in [
+            ("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1", None),
+            ("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3", str_to_sq("f6")),
+            ("4k3/8/8/8/8/8/8/4K3 w - a1 0 1", None),
+            ("4k3/8/8/8/8/8/8/4K3 b - h8 0 1", None),
+        ] {
+            assert_eq!(Board::from_fen(fen).unwrap().ep_sq, ep, "{fen}");
+        }
+    }
 
     #[test]
     fn hash_survives_make_unmake() {

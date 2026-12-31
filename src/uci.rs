@@ -317,7 +317,8 @@ pub fn uci_loop(
                 }
 
                 let ponder_out = ponder_enabled;
-                let board_arc = Arc::clone(&smp.board);
+
+                let mut board = smp.board.lock().unwrap().clone();
                 let tt_arc    = Arc::clone(&smp.tt);
                 let tb_arc    = Arc::clone(&smp.tb);
                 let tbh_arc   = Arc::clone(&smp.tbhits);
@@ -338,7 +339,6 @@ pub fn uci_loop(
                 let pd_nthreads = num_threads.max(1);
 
                 let handle = std::thread::spawn(move || {
-                    let mut board    = board_arc.lock().unwrap();
                     let tables       = tbl_slot.lock().unwrap().take().unwrap_or_default();
                     let mut searcher = Searcher::new(
                         limits,
@@ -391,8 +391,7 @@ pub fn uci_loop(
                         && !pmove.is_null()
                     {
 
-                        let mut pb = board.clone();
-                        drop(board);
+                        let mut pb = board;
                         let mut ok = false;
 
                         let is_legal = |b: &Board, m: Move| {

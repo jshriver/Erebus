@@ -1,4 +1,4 @@
-/// Small xorshift-multiply PRNG (seeded from the clock or an explicit seed).
+
 
 pub struct Rng(u64);
 

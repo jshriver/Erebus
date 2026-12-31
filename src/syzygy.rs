@@ -1,5 +1,4 @@
-//!  Mental note: look into altenatives for syzygy probing due to the 
-//!  issues and efficiency concerns with shakmaty_syzygy
+
 
 use std::num::NonZeroU32;
 use std::path::Path;

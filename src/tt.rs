@@ -71,8 +71,8 @@ pub struct TranspositionTable {
 impl TranspositionTable {
     pub fn new(mb: usize) -> Self {
         let bytes   = mb * 1024 * 1024;
-        let entries = (bytes / 16).next_power_of_two() >> 1;
-        let entries = entries.max(1);
+
+        let entries = 1usize << (bytes / 16).max(1).ilog2();
         let mut table = Vec::with_capacity(entries * 2);
         for _ in 0..entries * 2 { table.push(AtomicU64::new(0)); }
         TranspositionTable { table, mask: entries - 1, generation: AtomicU8::new(0) }
@@ -100,18 +100,16 @@ impl TranspositionTable {
         let depth    = depth.min(127);
         let i        = self.index(key);
         let old_data = self.table[i + 1].load(Ordering::Relaxed);
-        let old_k    = self.table[i    ].load(Ordering::Relaxed);
-        let old_key  = old_k ^ old_data;
         let cur_gen  = self.generation.load(Ordering::Relaxed) & GEN_MASK;
 
-        let (_, _, _, old_depth, _, old_gen) = unpack(old_data);
+        let (old_mv, _, _, old_depth, _, old_gen) = unpack(old_data);
+
+        let old_key = self.table[i].load(Ordering::Relaxed) ^ old_data;
+        let mv = if mv.is_null() && old_key == key { old_mv } else { mv };
 
         let replace = old_data == 0
-            || if old_key == key {
-                depth >= old_depth
-            } else {
-                old_gen != cur_gen || depth >= old_depth
-            };
+            || old_gen != cur_gen
+            || depth >= old_depth;
 
         if replace {
             let data = pack(mv, score, eval, depth, bound, cur_gen);
@@ -158,6 +156,41 @@ impl TranspositionTable {
 mod tests {
     use super::*;
     use crate::eval::{INF, MATE_SCORE};
+
+    #[test]
+    fn table_uses_the_requested_memory() {
+        for mb in [1usize, 2, 16, 64] {
+            assert_eq!(TranspositionTable::new(mb).table.len() * 8, mb << 20, "{mb} MB");
+        }
+
+        assert_eq!(TranspositionTable::new(100).table.len() * 8, 64 << 20);
+    }
+
+    #[test]
+    fn deep_entry_from_an_older_search_is_replaced() {
+        let tt = TranspositionTable::new(1);
+        let (key, a, b) = (0x1234_5678_9ABC_DEF0, Move(0x0101), Move(0x0202));
+        tt.store(key, a, 10, 0, 20, Bound::Exact);
+        tt.store(key, b, 20, 0, 5, Bound::Exact);
+        assert_eq!(tt.probe(key).unwrap().mv, a, "same search: the deeper entry stays");
+        tt.new_generation();
+        tt.store(key, b, 20, 0, 5, Bound::Exact);
+        assert_eq!(tt.probe(key).unwrap().mv, b, "new search: the stale entry goes");
+    }
+
+    #[test]
+    fn store_without_a_move_keeps_the_old_one() {
+        let tt = TranspositionTable::new(1);
+        let (key, mv) = (0x1234_5678_9ABC_DEF0, Move(0x0101));
+        tt.store(key, mv, 10, 0, 0, Bound::Lower);
+        tt.store(key, Move::NULL, 30, 0, 0, Bound::Upper);
+        let e = tt.probe(key).unwrap();
+        assert_eq!((e.mv, e.score), (mv, 30));
+
+        let other = key ^ (1 << 63);
+        tt.store(other, Move::NULL, 0, 0, 0, Bound::Upper);
+        assert!(tt.probe(other).unwrap().mv.is_null());
+    }
 
     #[test]
     fn pack_round_trips() {

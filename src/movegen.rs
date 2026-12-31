@@ -80,7 +80,7 @@ impl MoveGen {
             Self::add_promotions(cap_e & RANK_1, 7, true, true, moves);
             Self::add_promotions(cap_w & RANK_1, 9, true, true, moves);
         }
-
+        Self::gen_en_passant(board, us, moves);
     }
 
     fn gen_pawns(board: &Board, us: Color, occ: Bitboard, theirs: Bitboard, moves: &mut MoveList) {
@@ -487,6 +487,35 @@ mod tests {
         ] {
             let mut b = Board::from_fen(fen).unwrap();
             assert_order_matches(&mut b, 3);
+        }
+    }
+
+    fn assert_captures_match(board: &mut Board, depth: u32) {
+        let mut all = MoveList::new();
+        MoveGen::generate_all(board, &mut all);
+        let mut caps = MoveList::new();
+        MoveGen::generate_captures_legal(board, &mut caps);
+        let noisy = all.iter().copied().filter(|m| m.is_capture() || m.is_promotion()).collect();
+        assert_eq!(
+            sorted_uci(caps.iter().copied().collect()), sorted_uci(noisy), "at {}", board.to_fen(),
+        );
+        if depth == 0 { return; }
+        for &mv in all.iter() {
+            board.make_move_no_nnue(mv);
+            assert_captures_match(board, depth - 1);
+            board.unmake_move_no_nnue();
+        }
+    }
+
+    #[test]
+    fn captures_match_the_full_list() {
+        for fen in [
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+            "8/8/8/K2pP2r/8/8/8/7k w - d6 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        ] {
+            assert_captures_match(&mut Board::from_fen(fen).unwrap(), 2);
         }
     }
 

@@ -10,20 +10,17 @@ use crate::moves::MoveList;
 use crate::search::{SearchLimits, SearchTables, Searcher};
 use crate::tt::TranspositionTable;
 
-/// Random plies from the start position: 8 or 9, so both sides get to move.
 const STARTPOS_PLIES: u32 = 8;
-/// Random plies after a book line: 2 or 3, keeping the book's character.
+
 const BOOK_PLIES: u32 = 2;
-/// Soft node budget of the verification search.
+
 const VERIFY_NODES: u64 = 5000;
-/// Reject positions whose verification score is beyond this (centipawns).
+
 const MAX_SCORE: i32 = 1000;
 const HASH_MB: usize = 8;
-/// Give up after this many rejected attempts in a row (a broken book).
+
 const MAX_REJECTS: u32 = 100_000;
 
-/// Handle `genfens N seed S book <path|None> [extra...]` (tokens include
-/// `genfens`). Extra trailing arguments are ignored.
 pub fn run(tokens: &[&str]) {
     let value = |key: &str| {
         tokens.iter().position(|t| t.eq_ignore_ascii_case(key)).and_then(|i| tokens.get(i + 1)).copied()
@@ -73,8 +70,6 @@ pub fn run(tokens: &[&str]) {
     let _ = out.flush();
 }
 
-/// One random opening, or `None` if it ends the game, is unbalanced, or the
-/// book line does not parse.
 fn candidate(book: &EpdBook, rng: &mut Rng, tt: &Arc<TranspositionTable>) -> Option<String> {
     let (mut board, base) = if book.is_empty() {
         (Board::start_pos(), STARTPOS_PLIES)
@@ -122,12 +117,6 @@ fn candidate(book: &EpdBook, rng: &mut Rng, tt: &Arc<TranspositionTable>) -> Opt
     Some(board.to_fen())
 }
 
-/// An EPD/FEN book: the whole file in one buffer plus the byte range of each
-/// non-empty, non-comment line. OpenBench books run to hundreds of MB, and a
-/// String per line costs seconds of allocation -- enough, with one engine per
-/// thread loading at once, to trip OpenBench's 15 s genfens stall timeout.
-/// Board::from_fen reads the first four fields and tolerates EPD opcodes in
-/// place of the move counters.
 struct EpdBook {
     text:  String,
     lines: Vec<(usize, usize)>,

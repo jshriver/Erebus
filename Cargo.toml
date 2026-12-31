@@ -1,6 +1,6 @@
 [package]
 name = "erebus"
-version = "2.2.7"
+version = "3.0.1"
 edition = "2024"
 rust-version = "1.88"
 description = "UCI chess engine with NNUE evaluation"
@@ -13,6 +13,21 @@ path = "src/main.rs"
 shakmaty = "0.30.1"
 shakmaty-syzygy = "0.28.1"
 sfbinpack = "0.6.5"
+
+[build-dependencies]
+sha2 = "0.11.1"         # build.rs verifies the net it downloads
+
+# Hashing 182 MB takes far too long unoptimised, and build scripts are by default.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+
+[features]
+# Compile nets/net.nnue into the binary. `--no-default-features` reads it from
+# the source tree at runtime instead (much faster builds while developing).
+default = ["embed"]
+embed   = []
 
 [profile.release]
 opt-level     = 3

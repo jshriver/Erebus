@@ -6,7 +6,7 @@ use crate::board::{Board, Color, Piece};
 use crate::eval::{evaluate, DRAW_SCORE, INF, MATE_SCORE};
 use crate::movegen::MoveGen;
 use crate::moves::{Move, MoveList};
-use crate::see::see;
+use crate::see::{see, SEE_VALUE};
 use crate::syzygy::{self, tb_wdl_score, SyzygyTb, WdlResult, TB_WIN_SCORE};
 use crate::tt::{Bound, TranspositionTable, EVAL_NONE};
 
@@ -65,8 +65,15 @@ const HP_MARGIN:    i32 = 2_048;
 const RAZORING_MAX_DEPTH: u32 = 3;
 const RAZORING_MARGIN:    i32 = 150;
 
+const SE_MIN_DEPTH:     u32 = 8;
+const SE_MARGIN:        i32 = 2;
+
+const SE_DOUBLE_MARGIN: i32 = 20;
+
 const ASP_MIN_DEPTH: u32 = 5;
 const ASP_START_DELTA: i32 = 12;
+
+const SCORE_LOSING_CAPTURE_BASE: i32 = -1_000_000;
 
 const MVV_LVA: [[i32; 6]; 6] = [
     [15, 14, 13, 12, 11, 10],
@@ -223,6 +230,10 @@ pub struct Searcher {
 
     root_hist_len: usize,
 
+    root_depth:    u32,
+
+    excluded:      [Move; MAX_PLY],
+
     root_excluded: Vec<Move>,
 
     root_tb:       Vec<Move>,
@@ -276,6 +287,8 @@ impl Searcher {
             last_score:   0,
             thread_id,
             root_hist_len: 0,
+            root_depth:    0,
+            excluded:      [Move::NULL; MAX_PLY],
             root_excluded: Vec::new(),
             root_tb:       Vec::new(),
             stopped:   false,
@@ -500,6 +513,7 @@ impl Searcher {
     }
 
     fn aspiration(&mut self, board: &mut Board, depth: u32, prev_score: i32) -> i32 {
+        self.root_depth = depth;
         if depth < ASP_MIN_DEPTH {
             return self.negamax(board, depth, -INF, INF, 0, false);
         }
@@ -571,17 +585,21 @@ impl Searcher {
         }
 
         let is_pv = beta - alpha > 1;
+        let excluded = self.excluded[ply];
+        let verifying = !excluded.is_null();
 
         let mut tt_move  = Move::NULL;
         let mut tt_score = 0i32;
         let mut tt_bound: Option<Bound> = None;
         let mut tt_eval  = EVAL_NONE;
+        let mut tt_depth = 0u32;
         if let Some(e) = self.tt.probe(board.hash) {
             tt_move  = e.mv;
             tt_eval  = e.eval;
             tt_score = TranspositionTable::score_from_tt(e.score, ply);
             tt_bound = Some(e.bound);
-            if e.depth as u32 >= depth && !is_pv && ply > 0 {
+            tt_depth = e.depth as u32;
+            if tt_depth >= depth && !is_pv && ply > 0 && !verifying {
                 let usable = match e.bound {
                     Bound::Exact      => true,
                     Bound::Lower => tt_score >= beta,
@@ -613,7 +631,7 @@ impl Searcher {
 
         let corr_eval = static_eval;
 
-        if !in_check && let Some(b) = tt_bound {
+        if !in_check && !verifying && let Some(b) = tt_bound {
             match b {
                 Bound::Lower | Bound::Exact if tt_score > static_eval => static_eval = tt_score,
                 Bound::Upper | Bound::Exact if tt_score < static_eval => static_eval = tt_score,
@@ -625,6 +643,7 @@ impl Searcher {
         let mut tb_ceil  = INF;
         if ply > 0
             && !in_check
+            && !verifying
             && let Some(tb) = self.tb.as_ref()
             && let pieces = board.occupied().count_ones() as usize
             && pieces <= tb.card()
@@ -664,7 +683,7 @@ impl Searcher {
 
         let non_mate_beta = beta < MATE_SCORE - MAX_PLY as i32;
 
-        if !is_pv && ply > 0 && !in_check && depth <= RFP_MAX_DEPTH && non_mate_beta {
+        if !is_pv && ply > 0 && !in_check && !verifying && depth <= RFP_MAX_DEPTH && non_mate_beta {
             let margin = RFP_MARGIN * depth as i32;
             if static_eval - margin >= beta {
                 return static_eval - margin;
@@ -674,6 +693,7 @@ impl Searcher {
         if !is_pv
             && ply > 0
             && !in_check
+            && !verifying
             && depth <= RAZORING_MAX_DEPTH
             && alpha > -(MATE_SCORE - MAX_PLY as i32)
             && static_eval + RAZORING_MARGIN * depth as i32 <= alpha
@@ -688,6 +708,7 @@ impl Searcher {
         if !is_pv
             && ply > 0
             && !was_null
+            && !verifying
             && !in_check
             && depth >= NMP_MIN_DEPTH
             && non_mate_beta
@@ -731,7 +752,7 @@ impl Searcher {
             scores[i] = if mv == tt_move {
                 SCORE_TT_MOVE
             } else {
-                self.score_move(board, mv, ply, opp_threats, counter)
+                self.score_move(board, mv, ply, opp_threats, counter, true)
             };
         }
 
@@ -757,6 +778,9 @@ impl Searcher {
             scores.swap(i, best_j);
 
             let mv = moves[i];
+            if mv == excluded {
+                continue;
+            }
             if root_excl
                 && (self.root_excluded.contains(&mv)
                     || (!self.root_tb.is_empty() && !self.root_tb.contains(&mv)))
@@ -814,6 +838,32 @@ impl Searcher {
                 }
             }
 
+            let mut extension = 0i32;
+            if mv == tt_move
+                && ply > 0
+                && !verifying
+                && depth >= SE_MIN_DEPTH
+                && tt_depth + 3 >= depth
+                && matches!(tt_bound, Some(Bound::Lower | Bound::Exact))
+                && tt_score.abs() < TB_WIN_SCORE - 1000
+                && (ply as u32) < 2 * self.root_depth
+            {
+                let s_beta = tt_score - SE_MARGIN * depth as i32;
+                self.excluded[ply] = mv;
+                let s = self.negamax(board, (depth - 1) / 2, s_beta - 1, s_beta, ply, was_null);
+                self.excluded[ply] = Move::NULL;
+                if self.time_up() { return 0; }
+                if s < s_beta {
+                    extension = if !is_pv && s < s_beta - SE_DOUBLE_MARGIN { 2 } else { 1 };
+                } else if !is_pv && s_beta >= beta {
+
+                    return s_beta;
+                } else if tt_score >= beta {
+                    extension = -1;
+                }
+            }
+            let new_depth = (depth as i32 - 1 + extension) as u32;
+
             board.make_move(mv);
             searched += 1;
             if !is_noisy {
@@ -843,16 +893,16 @@ impl Searcher {
                 );
 
                 if score > alpha {
-                    score = -self.negamax(board, depth - 1, -alpha - 1, -alpha, ply + 1, false);
+                    score = -self.negamax(board, new_depth, -alpha - 1, -alpha, ply + 1, false);
                 }
             } else if !is_pv || searched > 1 {
-                score = -self.negamax(board, depth - 1, -alpha - 1, -alpha, ply + 1, false);
+                score = -self.negamax(board, new_depth, -alpha - 1, -alpha, ply + 1, false);
             } else {
                 score = alpha;
             }
 
             if is_pv && (searched == 1 || (score > alpha && score < beta)) {
-                score = -self.negamax(board, depth - 1, -beta, -alpha, ply + 1, false);
+                score = -self.negamax(board, new_depth, -beta, -alpha, ply + 1, false);
             }
 
             board.unmake_move();
@@ -895,7 +945,7 @@ impl Searcher {
                         self.update_history(stm, qf, qt, qs, qd, -bonus);
                     }
                 }
-                if !root_excl {
+                if !root_excl && !verifying {
                     if !in_check {
                         self.update_corr(board, depth, raw_eval, corr_eval, score, Bound::Lower, mv);
                     }
@@ -933,7 +983,7 @@ impl Searcher {
         } else {
             bound
         };
-        if !root_excl {
+        if !root_excl && !verifying {
             if !in_check {
                 self.update_corr(board, depth, raw_eval, corr_eval, best_score, store_bound, best_move);
             }
@@ -1029,7 +1079,7 @@ impl Searcher {
             scores[i] = if mv == tt_move {
                 SCORE_TT_MOVE
             } else {
-                self.score_move(board, mv, ply, 0, Move::NULL)
+                self.score_move(board, mv, ply, 0, Move::NULL, false)
             };
         }
 
@@ -1094,7 +1144,15 @@ impl Searcher {
         best_score
     }
 
-    fn score_move(&self, board: &Board, mv: Move, ply: usize, opp_threats: u64, counter: Move) -> i32 {
+    fn score_move(
+        &self,
+        board: &Board,
+        mv: Move,
+        ply: usize,
+        opp_threats: u64,
+        counter: Move,
+        split_losing: bool,
+    ) -> i32 {
         let from = mv.from() as usize;
         let to   = mv.to() as usize;
 
@@ -1112,7 +1170,16 @@ impl Searcher {
         if mv.is_capture() {
             let victim = board.sq_piece[to].map_or(Piece::Pawn as usize, |(p, _)| p as usize);
             let attacker = board.sq_piece[from].map_or(0, |(p, _)| p as usize);
-            return SCORE_CAPTURE_BASE + MVV_LVA[victim][attacker];
+
+            let base = if split_losing
+                && SEE_VALUE[victim] < SEE_VALUE[attacker]
+                && !self.see_ge(board, mv, 0)
+            {
+                SCORE_LOSING_CAPTURE_BASE
+            } else {
+                SCORE_CAPTURE_BASE
+            };
+            return base + MVV_LVA[victim][attacker];
         }
 
         if ply < MAX_PLY {
@@ -1174,7 +1241,13 @@ impl Searcher {
 
     fn is_draw(&self, board: &Board, ply: usize) -> bool {
         if board.halfmove >= 100 {
-            return true;
+
+            if !board.in_check() {
+                return true;
+            }
+            let mut moves = MoveList::new();
+            MoveGen::generate_all(board, &mut moves);
+            return !moves.is_empty();
         }
         if Self::is_material_draw(board) {
             return true;
@@ -1347,6 +1420,24 @@ mod tests {
         s.limits.max_depth = 4;
         let mv = s.search(&mut board);
         assert_eq!(mv.to_uci(), "a1a8");
+    }
+
+    #[test]
+    fn mate_on_the_hundredth_halfmove_wins() {
+        crate::nnue::load_embedded();
+        let search = |fen: &str| {
+            let mut board = Board::from_fen(fen).unwrap();
+            let mut s = mk_searcher();
+            s.limits.max_depth = 4;
+            let mv = s.search(&mut board);
+            (mv.to_uci(), s.score())
+        };
+        let (mv, score) = search("6k1/5ppp/8/8/8/8/8/R6K w - - 99 80");
+        assert_eq!(mv, "a1a8");
+        assert!(score >= MATE_SCORE - 10, "score {score}");
+
+        let (_, score) = search("6k1/8/8/8/8/8/8/R6K w - - 99 80");
+        assert_eq!(score, DRAW_SCORE);
     }
 
     #[test]

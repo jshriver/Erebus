@@ -1,4 +1,4 @@
-//!  Dream come true, 1996-2026 Halloween release
+
 mod bench;
 mod bitboard;
 mod board;

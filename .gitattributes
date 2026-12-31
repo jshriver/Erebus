@@ -1,0 +1,4 @@
+# Read by bash on every platform, so never CRLF.
+*.sh             text eol=lf
+nets/net.sha256  text eol=lf
+*.nnue           binary
